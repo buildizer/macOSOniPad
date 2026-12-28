@@ -151,9 +151,24 @@ new_rec = """    bool sent_any = false;
             sleep_ms(300);
     }
     if (!sent_any) {
-        // macOSOniPad NVMe fsboot mode: iBSS-stick redirects Recovery 'bootx' to do_fsboot
-        INFO("triggering NVMe fsboot via bootx");
-        ctrl(b, 0x40, 1, 0, 0, "bootx", 6, 2000);
+        // macOSOniPad NVMe fsboot mode:
+        // 1. Wait 1.2s after Recovery USB enumerates so iBoot finishes nvme0 registration.
+        // 2. Match libirecovery: SET_INTERFACE(0, 0) before vendor EP0 command.
+        // 3. CRITICAL: keep "bootx\0" in SRAM (NOT XIP flash!) — PIO-USB bit-bangs 12 Mbps
+        //    OUT packets inside its IRQ (83ns/bit), where an XIP cache miss corrupts DATA1.
+        // 4. Hold solid GREEN passively (SOF only, ZERO bus resets) until iBoot finishes
+        //    loading all 46 MB from NVMe and drops D+ in quiesce_and_jump -> XNU.
+        static uint8_t cmd_bootx[6] = {'b', 'o', 'o', 't', 'x', 0};
+        sleep_ms(1200);
+        ctrl(b, 0x01, 11, 0, 0, NULL, 0, 500);
+        INFO("triggering NVMe fsboot via SRAM bootx");
+        ctrl(b, 0x40, 1, 0, 0, cmd_bootx, 6, 5000);
+        led_set_state(LED_STATE_SUCCESS);
+        for (int w = 0; w < 300; w++) {
+            sleep_ms(100);
+            if (w >= 25 && !b->root->connected)
+                break;
+        }
     }
     return 0;"""
 assert old_rec in bsrc, "Could not match recovery_boot loop in boot.c"
@@ -338,6 +353,7 @@ old_auto_ret2 = """        if (ret == -2) {
             continue;
         }"""
 new_auto_ret2 = """        if (ret == -2) {
+            static bool saw_non_dfu = false;
             extern volatile uint16_t stick_last_vid, stick_last_pid;
             extern volatile bool stick_last_pwnd;
             if (stick_last_vid == 0x05AC && stick_last_pid == 0x1227 && stick_last_pwnd) {
@@ -346,19 +362,35 @@ new_auto_ret2 = """        if (ret == -2) {
                 led_set_state(LED_STATE_SUCCESS);
                 go_passthrough();
             }
-            /* Poll BOOT button in 50ms slices during the 500ms idle wait for responsive mode toggle */
-            for (int sl = 0; sl < 10; sl++) {
-                if (sample_bootsel_safe())
-                    toggle_mode_and_persist(true);
-                sleep_ms(50);
+            if (stick_last_vid != 0 && !(stick_last_vid == 0x05AC && stick_last_pid == 0x1227)) {
+                saw_non_dfu = true;
+            } else if (saw_non_dfu && stick_last_vid == 0) {
+                /* Booted iPad powered down for button-DFU: fresh cold reboot so PIO-USB
+                   is 100% pristine when SecureROM DFU attaches ~3s later (matches pt264). */
+                watchdog_reboot(0, SRAM_END, 1);
+                while (1) {}
             }
+            /* Keep Core 1 PIO-USB 100% uninterrupted while waiting for DFU attach
+               (BOOT mode toggle remains active during the 2s startup blink). */
+            sleep_ms(CONNECTION_FAIL_SLEEP_MS);
             usb_bus_reset_open_ep0();
             continue;
         }"""
 assert old_auto_ret2 in msrc, "Could not match do_auto ret==-2 block in main.c"
 msrc = msrc.replace(old_auto_ret2, new_auto_ret2, 1)
 
-# 3c-2b. After exploit_run() succeeds: Stick Mode runs stick_boot(false); Dev Passthrough Mode goes straight to GREEN passthrough!
+# 3c-2b. After exploit_run() succeeds: Stick Mode runs stick_boot(false) (which holds solid GREEN
+#        passively until iBoot drops D+ to jump into XNU), then cleanly reboots back to idle.
+#        Dev Passthrough Mode goes straight to GREEN passthrough.
+old_stick_done = """    led_set_state(LED_STATE_SUCCESS);
+    go_passthrough();"""
+new_stick_done = """    led_set_state(LED_STATE_SUCCESS);
+    sleep_ms(500);
+    watchdog_reboot(0, SRAM_END, 1);
+    while (1) {}"""
+assert old_stick_done in msrc, "Could not match stick_boot tail in main.c"
+msrc = msrc.replace(old_stick_done, new_stick_done, 1)
+
 old_post_exp = """#if USBLITER8_STICK
     if (stick_have_images)
         stick_boot(false);
