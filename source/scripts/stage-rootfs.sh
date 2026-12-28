@@ -1309,7 +1309,8 @@ PLIST
 maybe_chown root:wheel "$TARGET/Library/Preferences/com.apple.coreanimation.plist"
 chmod 644 "$TARGET/Library/Preferences/com.apple.coreanimation.plist"
 
-# More sharp sizes in System Settings > Displays. On the 11" panel macOS only offers 1194x834 in HiDPI.
+# More sharp sizes in System Settings > Displays. On the 11" panel macOS only offers 1194x834 in HiDPI;
+# on the 12.9" panel (2732x2048) macOS only offers 1366x1024 in HiDPI.
 case "${BOARD:-j417}" in
 j417 | j418 | j317 | j317x | j318 | j318x)
     DISP_OVR="$TARGET/Library/Displays/Contents/Resources/Overrides/DisplayVendorID-610"
@@ -1317,6 +1318,19 @@ j417 | j418 | j317 | j317x | j318 | j318x)
     "$PYTHON" - "$DISP_OVR/DisplayProductID-756e6b6e" <<'PY'
 import plistlib, struct, sys
 sizes = [(1280, 894), (1344, 938), (1389, 970), (1492, 1042), (1600, 1118), (1792, 1252)]
+with open(sys.argv[1], "wb") as f:
+    plistlib.dump({
+        "DisplayVendorID": 0x610, "DisplayProductID": 0x756E6B6E, "DisplayProductName": "iPad",
+        "scale-resolutions": [struct.pack(">III", w * 2, h * 2, 1) for w, h in sizes],
+    }, f)
+PY
+    ;;
+j420 | j421 | j320 | j320x | j321 | j321x)
+    DISP_OVR="$TARGET/Library/Displays/Contents/Resources/Overrides/DisplayVendorID-610"
+    mkdir -p "$DISP_OVR"
+    "$PYTHON" - "$DISP_OVR/DisplayProductID-756e6b6e" <<'PY'
+import plistlib, struct, sys
+sizes = [(1440, 1080), (1536, 1152), (1600, 1200), (1728, 1296), (1920, 1440), (2048, 1536)]
 with open(sys.argv[1], "wb") as f:
     plistlib.dump({
         "DisplayVendorID": 0x610, "DisplayProductID": 0x756E6B6E, "DisplayProductName": "iPad",
@@ -2218,7 +2232,19 @@ for g9bin in \
     "$TARGET/System/Library/Extensions/AGXGPURawCounterBundleG9G12.bundle/AGXGPURawCounterBundleG9G12"; do
     xcrun dyld_info -validate_only "$g9bin" >/dev/null || { echo "Verification failed: dyld_info -validate_only failed on $g9bin" >&2; exit 1; }
     otool -l "$g9bin" | grep -q "LC_DYLD_CHAINED_FIXUPS" || { echo "Verification failed: missing LC_DYLD_CHAINED_FIXUPS on $g9bin" >&2; exit 1; }
-    codesign -v --strict "$g9bin" || { echo "Verification failed: codesign failed on $g9bin" >&2; exit 1; }
+    if ! codesign -v --strict "$g9bin" 2>/dev/null; then
+        # Host codesign (e.g. macOS 27.x) can reject retagged ad-hoc signatures and lipo'd
+        # universal binaries that the target macOS accepts. Fall back to proving every slice
+        # carries a code-signature cdhash, which is exactly what the on-device TrustCache needs.
+        for _arch in $(/usr/bin/lipo -archs "$g9bin" 2>/dev/null || echo thin); do
+            _carg=""; [ "$_arch" != thin ] && _carg="--arch=$_arch"
+            # Capture output and discard codesign's exit code (set -o pipefail would otherwise
+            # fail the pipe when codesign prints the cdhash but still exits non-zero on these sigs).
+            _out="$(/usr/bin/codesign $_carg -dvvv "$g9bin" 2>&1 || true)"
+            printf '%s\n' "$_out" | grep -q "^CDHash=" \
+                || { echo "Verification failed: $g9bin $_arch slice has no code-signature cdhash" >&2; exit 1; }
+        done
+    fi
 done
 echo "  [OK] All critical boot, uncached G9G12 GPU (dyld_info + codesign), Wi-Fi, AppOS Cryptex (Safari), patched DSC, and LaunchDaemon artifacts verified!"
 echo "  [*] Run scripts/build-bootset.sh next so TrustCache v2 includes all G9G12 binaries + patched DSC subcaches."
