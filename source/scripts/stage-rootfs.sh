@@ -1295,13 +1295,20 @@ PLIST
 maybe_chown root:wheel "$TARGET/Library/Preferences/com.apple.windowserver.plist"
 chmod 644 "$TARGET/Library/Preferences/com.apple.windowserver.plist"
 
-# Disable broken Display ICC push when iPadOS IOMFB does not advertise IOMFBSupportsICC
+# Disable broken Display ICC push (iPadOS IOMFB does not advertise IOMFBSupportsICC)
+# and disable QuartzCore framebuffer/IOSurface lossless compression (A12Z G11G lacks
+# G13+ lossless compression metadata; leaving them enabled causes #FF00FF magenta
+# tile corruption with dashed scanlines during animations and display mode switches).
 cat > "$TARGET/Library/Preferences/com.apple.coreanimation.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
     <key>CAEnableDisplayICC</key>
+    <false/>
+    <key>CAEnableFramebufferCompression</key>
+    <false/>
+    <key>CAEnableIOSurfaceCompression</key>
     <false/>
 </dict>
 </plist>
@@ -1330,7 +1337,9 @@ j420 | j421 | j320 | j320x | j321 | j321x)
     mkdir -p "$DISP_OVR"
     "$PYTHON" - "$DISP_OVR/DisplayProductID-756e6b6e" <<'PY'
 import plistlib, struct, sys
-sizes = [(1440, 1080), (1536, 1152), (1600, 1200), (1728, 1296), (1920, 1440), (2048, 1536)]
+# Keep backing framebuffers <= 9.0M pixels (matching the 11" ceiling) so 120 Hz
+# mode switches stay within A12Z/IOMFB bandwidth and 6 GB RAM limits.
+sizes = [(1440, 1080), (1536, 1152), (1600, 1200), (1728, 1296)]
 with open(sys.argv[1], "wb") as f:
     plistlib.dump({
         "DisplayVendorID": 0x610, "DisplayProductID": 0x756E6B6E, "DisplayProductName": "iPad",
