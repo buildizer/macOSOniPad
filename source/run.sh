@@ -138,9 +138,15 @@ banner() {
     printf '====================================================================\n\n'
 }
 
+# ipsw & co. can leave the shared tty O_NONBLOCK, which makes `read` fail with EAGAIN and set -e quit.
+tty_blocking() {
+    python3 -c 'import os; os.set_blocking(0, True)' 2>/dev/null || true
+}
+
 pause_enter() {
     local msg="${1:-Press Return to continue...}"
     printf '\n%s ' "$msg"
+    tty_blocking
     read -r _
 }
 
@@ -151,6 +157,7 @@ ask_yes_no() {
     else
         printf '%s [y/N]: ' "$prompt"
     fi
+    tty_blocking
     read -r ans
     ans="${ans:-$default}"
     case "$ans" in
