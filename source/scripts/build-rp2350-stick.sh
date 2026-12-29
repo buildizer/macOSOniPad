@@ -353,9 +353,9 @@ old_auto_ret2 = """        if (ret == -2) {
             continue;
         }"""
 new_auto_ret2 = """        if (ret == -2) {
-            static bool saw_non_dfu = false;
             extern volatile uint16_t stick_last_vid, stick_last_pid;
             extern volatile bool stick_last_pwnd;
+            extern bool usb_bus_is_connected(void);
             if (stick_last_vid == 0x05AC && stick_last_pid == 0x1227 && stick_last_pwnd) {
                 if (!dev_passthrough_mode && stick_have_images)
                     stick_boot(false);
@@ -363,10 +363,13 @@ new_auto_ret2 = """        if (ret == -2) {
                 go_passthrough();
             }
             if (stick_last_vid != 0 && !(stick_last_vid == 0x05AC && stick_last_pid == 0x1227)) {
-                saw_non_dfu = true;
-            } else if (saw_non_dfu && stick_last_vid == 0) {
-                /* Booted iPad powered down for button-DFU: fresh cold reboot so PIO-USB
-                   is 100% pristine when SecureROM DFU attaches ~3s later (matches pt264). */
+                /* A booted OS (iPadOS/macOS) or non-DFU device is attached.
+                   Stop calling usb_bus_reset_open_ep0() every 500 ms so we never
+                   hammer or wedge the live OS USB stack; wait passively until it
+                   disconnects/powers down (e.g. button-DFU), then cold-reboot cleanly. */
+                while (usb_bus_is_connected()) {
+                    sleep_ms(200);
+                }
                 watchdog_reboot(0, SRAM_END, 1);
                 while (1) {}
             }
@@ -508,6 +511,10 @@ void usb_bus_ram_exec(void (*fn)(void *), void *arg) {
     restore_interrupts(irq);
     core1_park_req = false;
     (void)multicore_fifo_pop_blocking();
+}
+
+bool usb_bus_is_connected(void) {
+    return gBus.root != NULL && gBus.root->connected;
 }"""
 assert old_usb_end in usrc, "Could not match usb_bus_start in usb.c"
 usb_p.write_text(usrc.replace(old_usb_end, new_usb_end, 1))
